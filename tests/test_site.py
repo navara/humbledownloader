@@ -32,10 +32,10 @@ def site_with(http):
     return Site(http, sleep=lambda s: None)
 
 
-def cookie_file(tmp_path, names):
+def cookie_file(tmp_path, names, expires=0):
     lines = ["# Netscape HTTP Cookie File"]
     for n in names:
-        lines.append(f".humblebundle.com\tTRUE\t/\tTRUE\t0\t{n}\tvalue-{n}")
+        lines.append(f".humblebundle.com\tTRUE\t/\tTRUE\t{expires}\t{n}\tvalue-{n}")
     p = tmp_path / "cookies.txt"
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return str(p)
@@ -52,6 +52,17 @@ def test_load_session_keeps_only_the_session_cookie(tmp_path):
 def test_load_session_without_session_cookie(tmp_path):
     with pytest.raises(CookieFileError, match="0 ory_session_ cookies"):
         load_session(cookie_file(tmp_path, ["csrf_token_y"]))
+
+
+def test_session_cookie_with_expiry_0_is_sent(tmp_path):
+    s = load_session(cookie_file(tmp_path, ["ory_session_x"]))
+    r = s.prepare_request(requests.Request("GET", "https://www.humblebundle.com/"))
+    assert r.headers["Cookie"] == "ory_session_x=value-ory_session_x"
+
+
+def test_expired_session_cookie_is_refused(tmp_path):
+    with pytest.raises(CookieFileError, match="0 ory_session_ cookies"):
+        load_session(cookie_file(tmp_path, ["ory_session_x"], expires=1000000000))
 
 
 def test_missing_cookie_file_is_a_cookie_file_error(tmp_path):

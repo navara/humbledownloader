@@ -82,12 +82,18 @@ def load_session(cookie_file):
     try:
         with warnings.catch_warnings():  # cookiejar warns "bug!" on malformed lines
             warnings.simplefilter("ignore")
-            jar.load(ignore_discard=True)  # the session cookie has expiry 0
-    except OSError, ValueError:  # LoadError is an OSError; ValueError: not UTF-8
+            jar.load(ignore_discard=True, ignore_expires=True)
+    except (OSError, ValueError):  # LoadError is an OSError; ValueError: not UTF-8
         # the LoadError text quotes the offending line, cookie value included
         raise CookieFileError(
             f"{cookie_file} cannot be read as a Netscape cookie export"
         ) from None
+    for c in jar:
+        # exports write session cookies with expiry 0, which Python before 3.13.16,
+        # 3.14.8 and 3.15.1 takes for a date in 1970 (python/cpython#61366)
+        if c.expires == 0:
+            c.expires, c.discard = None, True
+    jar.clear_expired_cookies()
     found = [c for c in jar if c.name.startswith("ory_session_")]
     if len(found) != 1:
         raise CookieFileError(

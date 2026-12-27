@@ -12,7 +12,8 @@ cannot read stops the run. Use it only to download content you own.
 
 ## Requirements
 
-- None for the ready-made executables. To install from source: Python 3.15 or newer. uv installs it automatically; with pip or pipx, install it first
+- None for the ready-made executables. To install from source: Python 3.15, the only version tried against the real Humble site. Older versions
+  down to 3.11 pass the automated tests and might work too. uv installs a suitable Python automatically if you have none; with pip or pipx, install it first
   (`uv python install 3.15` or python.org).
 - [uv](https://docs.astral.sh/uv/) is recommended. `pipx` or a plain `pip install` work too (the package builds with the standard PEP 517 `uv_build` backend).
 - A Humble Bundle account and a browser in which you are logged in to humblebundle.com.

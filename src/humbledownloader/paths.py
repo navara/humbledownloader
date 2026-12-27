@@ -6,8 +6,8 @@ import re
 import unicodedata
 
 # Windows refuses these names, with or without an extension
-RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
-    f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)
+RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³"
 }
 BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 MAX_PATH = 260  # classic Windows limit; Explorer and many tools still enforce it
@@ -43,8 +43,7 @@ def check_component(name):
         raise PathError(f"illegal character in {name!r}")
     if name[-1] in " .":
         raise PathError(f"trailing dot or space in {name!r}")
-    # ntpath on every OS: the library must stay usable on Windows (posixpath has no isreserved)
-    if name.split(".")[0].strip().upper() in RESERVED or ntpath.isreserved(name):
+    if name.split(".")[0].strip().upper() in RESERVED:
         raise PathError(f"reserved name {name!r}")
 
 
