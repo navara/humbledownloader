@@ -9,6 +9,7 @@ __pycache__/
 cookies.json
 *.part
 .humble-state.json*
+.humble-catalog.json*
 .humble-lock
 .humble-moves.log
 probe-out/

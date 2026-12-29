@@ -22,6 +22,7 @@ class FileEntry:
     web_path: str  # url.web, may carry a publisher prefix ("publisher/x.zip")
     size: int
     md5: str
+    unavailable_after: str | None = None  # the site stops offering it then
 
     @property
     def file_name(self):
@@ -43,7 +44,7 @@ class Item:
 def parse_library(text):
     """(productEntitlementId, title) of every item on the library's Bundles tab."""
     items = find_value(text, "bundleItems")
-    if items is None:
+    if not isinstance(items, list):
         raise LayoutError("library page has no bundleItems")
     return [(_req(i, "productEntitlementId"), _req(i, "title")) for i in items]
 
@@ -56,6 +57,8 @@ def purchased_product_ids(rows):
     """
     out = []
     for row in rows:
+        if not isinstance(row, dict):
+            raise LayoutError("a row of the Purchased list is not an object")
         if row.get("type") == "download_drm_free":
             pid = _req(row, "productEntitlementId")
             if pid not in out:
@@ -87,6 +90,7 @@ def parse_item(text, product_entitlement_id, now=None):
         if unusable:
             item.skipped.append(f"{ent_title}: {unusable}")
             continue
+        after = ent.get("unavailableAfter")
         for dl in files:
             for st in dl.get("downloadStruct") or []:
                 web = (st.get("url") or {}).get("web")
@@ -96,7 +100,7 @@ def parse_item(text, product_entitlement_id, now=None):
                     problem = f"{st.get('name')} has no file"
                 elif PLACEHOLDER.search(web):
                     problem = f"{st.get('name')} has a placeholder file name {web!r}"
-                elif not isinstance(size, int) or isinstance(size, bool):
+                elif not usable_size(size):
                     problem = f"{web} has no usable size"
                 elif not isinstance(md5, str) or not MD5.fullmatch(md5):
                     problem = f"{web} has no usable md5"
@@ -114,9 +118,14 @@ def parse_item(text, product_entitlement_id, now=None):
                         web_path=web,
                         size=size,
                         md5=md5.lower(),
+                        unavailable_after=after if isinstance(after, str) else None,
                     )
                 )
     return item
+
+
+def usable_size(size):
+    return isinstance(size, int) and not isinstance(size, bool) and 0 <= size < 1 << 63
 
 
 def _unusable(ent, now):
@@ -127,21 +136,21 @@ def _unusable(ent, now):
     if ent.get("expired") is True:
         return "expired"
     before, after = ent.get("unavailableBefore"), ent.get("unavailableAfter")
-    if isinstance(before, str) and now < _when(before):
+    if isinstance(before, str) and now < when(before):
         return f"not available before {before}"
-    if isinstance(after, str) and now > _when(after):
+    if isinstance(after, str) and now > when(after):
         return f"not available after {after}"
     return None
 
 
-def _when(value):
+def when(value):
     try:
-        when = datetime.datetime.fromisoformat(value)
+        moment = datetime.datetime.fromisoformat(value)
     except ValueError:
         raise LayoutError(f"unreadable date {value!r}") from None
-    if when.tzinfo is None:
+    if moment.tzinfo is None:
         raise LayoutError(f"date without time zone {value!r}")
-    return when
+    return moment
 
 
 def _list_or_none(value, name):

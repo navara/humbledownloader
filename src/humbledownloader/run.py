@@ -10,15 +10,27 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 
+from . import cache
 from . import state as st
-from .download import DownloadError, LinkExpired, fetch
+from .download import BrokenOnServer, DownloadError, LinkExpired, discard, fetch
 from .flight import LayoutError
-from .paths import MAX_PATH, assign_targets, collision_key
+from .lock import Lock
+from .paths import (
+    MAX_PATH,
+    PathError,
+    add_suffix,
+    assign_targets,
+    check_inside,
+    check_regular,
+    collision_key,
+    path_limits,
+    recorded_path,
+)
+from .redact import one_line
 from .site import SiteError
 
 logger = logging.getLogger(__name__)
 
-LOCK_NAME = ".humble-lock"
 MOVES_LOG = ".humble-moves.log"  # old<TAB>new per moved file, for undoing by hand
 MAX_FAILED_PRODUCTS = 3  # items in a row where every download failed
 RENAME_RETRIES = (0.1, 0.5, 2.0, None)
@@ -35,77 +47,59 @@ class Task:
 class Summary:
     counts: Counter = field(default_factory=Counter)
     failures: list = field(default_factory=list)
+    broken: list = field(default_factory=list)  # known broken files, not tried again
     pending_bytes: int = 0
     downloaded_bytes: int = 0
 
     def fail(self, message):
+        message = one_line(message)
         self.counts["failed"] += 1
         self.failures.append(message)
         logger.error(message)
 
 
-class LibraryLocked(Exception):
-    pass
-
-
-class Lock:
-    """One run per library at a time."""
-
-    def __init__(self, library):
-        self.path = os.path.join(library, LOCK_NAME)
-
-    def __enter__(self):
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    owner = f.read().strip()
-            except OSError:
-                owner = "?"
-            raise LibraryLocked(
-                f"{self.path} exists: another run (process {owner}) is active, or "
-                "one was killed (then delete the file)"
-            ) from None
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        return self
-
-    def __exit__(self, *exc):
-        os.remove(self.path)
-
-
-def collect(site, summary, only=None):
-    """[(item html, Item)] for the Bundles tab plus DRM-free Purchased items;
-    with `only`, just the items whose title contains that text."""
+def collect(site, summary):
+    """([(item html, Item)], [ids of items that failed]) for the Bundles tab plus
+    DRM-free Purchased items."""
+    logger.info("Reading the library")
     library_html, bundles = site.library()
     ids = [pid for pid, _ in bundles]
     for pid in site.purchased_ids(library_html):
         if pid not in ids:
             ids.append(pid)
     logger.info("Library: %d bundles, %d items in total", len(bundles), len(ids))
-    items = []
+    items, unread = [], []
     for n, pid in enumerate(ids, 1):
         try:
-            html, item = site.item(pid)
+            items.append(site.item(pid))
         except (LayoutError, SiteError) as e:
             summary.fail(f"Item {pid}: {e}")
-            continue
+            unread.append(pid)
         except (AttributeError, TypeError) as e:  # page data of an unexpected shape
             summary.fail(
                 f"Item {pid}: unexpected page data ({e.__class__.__name__}: {e})"
             )
-            continue
+            unread.append(pid)
+        if n % 25 == 0 or n == len(ids):
+            logger.info("Read %d/%d items", n, len(ids))
+    return items, unread
+
+
+def select(items, only, summary):
+    """The items whose title contains `only` (all without it); logs their skipped
+    files and counts the items without files."""
+    selected = []
+    for html, item in items:
         if only and only.lower() not in item.title.lower():
             continue
         for reason in item.skipped:
             logger.warning("%s: %s", item.title, reason)
         if not item.files:
             summary.counts["items without files"] += 1
-        items.append((html, item))
-        if n % 25 == 0:
-            logger.info("Read %d/%d items", n, len(ids))
-    return items
+        selected.append((html, item))
+    if not selected:
+        raise LayoutError(f"no item title contains {only!r}")
+    return selected
 
 
 def plan(library, items, records, exclude, summary):
@@ -147,10 +141,22 @@ def plan(library, items, records, exclude, summary):
         record = records.get(e.key)
         recorded_size = None
         if record and record.get("path"):
-            old = os.path.join(library, record["path"])
-            if collision_key(old) != collision_key(path):
-                recorded_size = _size(old)
+            try:
+                old = recorded_path(library, record["path"])
+                if collision_key(old) != collision_key(path):
+                    check_inside(library, old)
+                    recorded_size = _size(old)
+            except PathError as err:
+                logger.warning("State file: %s; ignored", err)
         tasks.append(Task(e, path, st.decide(e, record, _size(path), recorded_size)))
+    long = sum(len(p) >= MAX_PATH for p in {t.path for t in tasks})
+    if long and os.name == "nt":
+        logger.warning(
+            "%d files have a path of %d or more characters: File Explorer and some "
+            "programs may not open them; a shorter library folder avoids that",
+            long,
+            MAX_PATH,
+        )
     return tasks
 
 
@@ -158,7 +164,10 @@ def _size(path):
     return os.path.getsize(path) if os.path.isfile(path) else None
 
 
-def execute(library, site, items, tasks, data, state_path, summary, dry_run, http=None):
+def execute(
+    library, site, items, tasks, data, state_path, summary, dry_run, http=None,
+    retry_broken=False,
+):  # fmt: skip
     records = data["files"]
     html_of = {item.product_entitlement_id: html for html, item in items}
     done_paths = {}  # collision key of a path handled in this run -> its record
@@ -180,6 +189,9 @@ def execute(library, site, items, tasks, data, state_path, summary, dry_run, htt
             _move(library, t, records, moved, done_paths, summary, dry_run)
             if not dry_run:
                 st.save(state_path, data)
+        elif st.is_broken(data, t.entry) and not retry_broken:
+            summary.counts["broken at Humble"] += 1
+            summary.broken.append(one_line(t.path))
         else:
             pending.append(t)
     if not dry_run:
@@ -219,15 +231,19 @@ def _move(library, t, records, moved, done_paths, summary, dry_run):
             summary.fail(f"{old} is shared and would move to two places; left in place")
             return
     else:
+        log_path = os.path.join(library, MOVES_LOG)
         try:
+            check_inside(library, old)
+            check_inside(library, os.path.dirname(t.path))
+            check_regular(log_path)
             os.makedirs(os.path.dirname(t.path), exist_ok=True)
-            rename_new(old, t.path)
-        except OSError as e:
+            with open(log_path, "a", encoding="utf-8") as log:
+                rename_new(old, t.path)
+                log.write(f"{old}\t{t.path}\n")
+        except (OSError, PathError) as e:
             summary.fail(f"Moving {old} -> {t.path}: {e}")
             return
         moved[old_key] = t.path
-        with open(os.path.join(library, MOVES_LOG), "a", encoding="utf-8") as log:
-            log.write(f"{old}\t{t.path}\n")
         summary.counts["moved"] += 1
         logger.info("Moved %s -> %s", old, t.path)
     records[t.entry.key] = dict(
@@ -249,7 +265,8 @@ def _download_product(
     summary,
     http,
 ):
-    """Sign once per item, then download its files. Returns (succeeded, failed)."""
+    """Sign once per item, then download its files. Returns (succeeded, failed), without
+    the files that are broken on the server."""
     ent_ids = sorted({t.entry.entitlement_id for t in group})
     urls = None
     ok = failed = 0
@@ -257,6 +274,7 @@ def _download_product(
         key = collision_key(t.path)
         if key in done_paths:  # same file listed under another entitlement
             records[t.entry.key] = dict(done_paths[key])
+            st.clear_broken(data, t.entry)
             st.save(state_path, data)
             continue
         for attempt in (1, 2):
@@ -274,6 +292,7 @@ def _download_product(
             try:
                 if url is None:
                     raise DownloadError("the signed links do not name this file")
+                check_inside(library, os.path.dirname(t.path))
                 update = t.action is st.Action.UPDATE
                 current = t.path if update and os.path.isfile(t.path) else None
                 logger.info("Downloading: %s", t.path)
@@ -288,9 +307,14 @@ def _download_product(
                     continue
                 summary.fail(f"{t.path}: signed link refused twice")
                 failed += 1
-            except (DownloadError, OSError) as e:
+            except (DownloadError, PathError, OSError) as e:
                 summary.fail(f"{t.path}: {e}")
-                failed += 1
+                if isinstance(e, BrokenOnServer):
+                    # the server answered: no reason to stop after a few of these
+                    st.mark_broken(data, t.entry)
+                    st.save(state_path, data)
+                else:
+                    failed += 1
             else:
                 ok += 1
                 if (size, md5) != (t.entry.size, t.entry.md5):
@@ -314,6 +338,7 @@ def _download_product(
                     "download" if part is not None else "adopted", True, size, md5,
                 )  # fmt: skip
                 done_paths[key] = records[t.entry.key]
+                st.clear_broken(data, t.entry)
                 st.save(state_path, data)
             break
     return ok, failed
@@ -328,11 +353,11 @@ def _install(part, path, update, md5):
     try:
         if update and os.path.exists(path):
             if _same_content(path, part, md5):
-                _discard(part)
+                discard(part)
                 return False
             aside = rename_aside(path)
             logger.info("Kept the previous version as %s", aside)
-            if len(aside) >= MAX_PATH:
+            if os.name == "nt" and len(aside) >= MAX_PATH:
                 logger.warning("The kept version's path has %d characters", len(aside))
         for delay in RENAME_RETRIES:
             try:
@@ -345,24 +370,8 @@ def _install(part, path, update, md5):
     except BaseException:
         if aside and not os.path.exists(path):
             rename_new(aside, path)
-        _discard(part)
+        discard(part)
         raise
-
-
-def _discard(part):
-    """Remove the tool's own .part, waiting for a scanner that still holds it;
-    if it stays locked, leave it with a warning rather than fail the file."""
-    for delay in RENAME_RETRIES:
-        try:
-            os.remove(part)
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            if delay is None:
-                logger.warning("%s stays locked; delete it by hand", part)
-                return
-            time.sleep(delay)
 
 
 def _same_content(path, part, md5):
@@ -380,12 +389,16 @@ def rename_aside(path):
 
     The new name carries the old file's own modification date: it names that version.
     """
-    stem, ext = os.path.splitext(path)
-    stamp = datetime.date.fromtimestamp(os.path.getmtime(path)).strftime("%Y%m%d")
-    candidate = f"{stem}_old-{stamp}{ext}"
+    limits = path_limits(os.path.dirname(path))
+    try:
+        date = datetime.date.fromtimestamp(os.path.getmtime(path))
+        stamp = date.strftime("%Y%m%d")
+    except (ValueError, OverflowError, OSError):  # a date the calendar cannot hold
+        stamp = "undated"
+    candidate = add_suffix(path, f"_old-{stamp}", limits)
     n = 1
-    while os.path.exists(candidate):
-        candidate = f"{stem}_old-{stamp}-{n}{ext}"
+    while os.path.lexists(candidate):
+        candidate = add_suffix(path, f"_old-{stamp}-{n}", limits)
         n += 1
     rename_new(path, candidate)
     return candidate
@@ -401,7 +414,13 @@ def rename_new(src, dst):
         os.rename(src, dst)
         return
     try:
-        os.link(src, dst)
+        # a link planted at src must move itself, not name the file it points to
+        if os.link in os.supports_follow_symlinks:
+            os.link(src, dst, follow_symlinks=False)
+        elif os.path.islink(src):
+            raise OSError(errno.ENOTSUP, "cannot link a link", src)
+        else:
+            os.link(src, dst)
     except FileExistsError:
         raise
     except OSError:  # no hard links here
@@ -416,20 +435,36 @@ def rename_new(src, dst):
         raise
 
 
-def run(library, site, exclude, dry_run=False, http=None, only=None):
+def run(
+    library, site, exclude, dry_run=False, http=None, only=None, use_cache=False,
+    retry_broken=False,
+):  # fmt: skip
     summary = Summary()
     state_path = os.path.join(library, st.STATE_NAME)
+    cache_path = os.path.join(library, cache.CACHE_NAME)
     with contextlib.nullcontext() if dry_run else Lock(library):
         data = st.load(state_path)
-        items = collect(site, summary, only)
-        if not items:
-            raise LayoutError(
-                f"no item title contains {only!r}"
-                if only
-                else "the library returned no items"
-            )
+        if use_cache:
+            cached, unread = cache.load(cache_path)
+            items = [(None, item) for item in cached]
+            for pid in unread:
+                summary.fail(f"Item {pid}: could not be read when the list was made")
+        else:
+            items, unread = collect(site, summary)
+            if not items:
+                raise LayoutError("the library returned no items")
+            try:
+                cache.save(cache_path, [item for _, item in items], unread)
+            except (st.StateError, OSError) as e:  # the read itself is still good
+                logger.warning(
+                    "The catalog was not saved, do not use --use-cache until a list "
+                    "saves it (an older one may still be there): %s",
+                    e,
+                )
+        items = select(items, only, summary)
         tasks = plan(library, items, data["files"], exclude, summary)
         execute(
-            library, site, items, tasks, data, state_path, summary, dry_run, http=http
-        )
+            library, site, items, tasks, data, state_path, summary, dry_run,
+            http=http, retry_broken=retry_broken,
+        )  # fmt: skip
     return summary

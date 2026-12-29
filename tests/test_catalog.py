@@ -61,6 +61,21 @@ def test_parse_item_files_and_skips():
     assert item.skipped == ["Game: Stream has no file"]
 
 
+def test_parse_item_keeps_the_end_of_availability():
+    after = "2999-01-01T00:00:00Z"
+    ents = [
+        entitlement(
+            "e1",
+            "A",
+            [download("k", "ebook", [struct("a.pdf")])],
+            unavailableAfter=after,
+        ),
+        entitlement("e2", "B", [download("k", "ebook", [struct("b.pdf")])]),
+    ]
+    item = parse_item(text_of(item_props("p1", "Bundle", ents)), "p1")
+    assert [f.unavailable_after for f in item.files] == [after, None]
+
+
 def test_parse_item_missing_required_field_names_it():
     ents = [
         entitlement(

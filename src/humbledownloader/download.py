@@ -1,4 +1,4 @@
-"""Fetch one file from cdn.humble.com into `<target>.part` and check it.
+"""Fetch one file from cdn.humble.com into a `.part` file and check it.
 
 The CDN needs no cookies; the signed URL carries its own token, so the
 URL must never be logged unredacted.
@@ -7,14 +7,28 @@ URL must never be logged unredacted.
 import base64
 import functools
 import hashlib
+import logging
 import os
 import re
+import time
+from urllib.parse import urljoin
 
 import requests
 
+from .paths import open_new, part_path
+
+logger = logging.getLogger(__name__)
+
 TIMEOUT = (10, 60)
 CHUNK = 1 << 20
-ETAG = re.compile(r'"([0-9a-f]{32})(?:-([1-9][0-9]*))?"')  # strong; "-N": N parts
+# The server that sends a file may prove it is newer than the catalog (_proven), so only
+# Humble's own hosts are asked, over https
+ALLOWED_URL = re.compile(
+    r"https://(?:[a-z0-9-]+\.)*(?:humble|humblebundle)\.com(?::443)?/", re.IGNORECASE
+)
+MAX_REDIRECTS = 5
+LOCKED_RETRIES = (0.2, 1.0, 3.0, None)  # antivirus or indexer still holds the file
+ETAG = re.compile(r'"([0-9a-f]{32})(?:-([1-9][0-9]{0,5}))?"')  # strong; "-N": N parts
 # Part size of the CDN's multipart uploads: every multipart ETag checked (2026-11-15)
 # was the md5 of the 5 MiB parts' md5s.
 PART_SIZE = 5 * 2**20
@@ -27,6 +41,10 @@ class DownloadError(Exception):
 
 class LinkExpired(DownloadError):
     """The signed URL was refused (403/410): sign again."""
+
+
+class BrokenOnServer(DownloadError):
+    """Humble's own copy of the file is empty: trying again soon does not help."""
 
 
 class Digests:
@@ -62,7 +80,7 @@ class Digests:
 
 
 def fetch(url, target, size, md5, http=None, progress=None, current=None):
-    """Download to target + '.part'; return (part path, size, md5) of what arrived.
+    """Download to part_path(target); return (part path, size, md5) of what arrived.
 
     It must match the catalog's size and md5, or, when Humble replaced the file
     but its catalog still lists the old one, the CDN must prove it (see
@@ -82,7 +100,10 @@ def fetch(url, target, size, md5, http=None, progress=None, current=None):
             r = _get(http, url)
             length = r.headers.get("Content-Length")
         if length == "0" and size:
-            raise DownloadError(
+            # its checksum tells a really empty object from a server in trouble
+            etag = ETAG.fullmatch(r.headers.get("ETag", ""))
+            empty = etag and etag[1] == hashlib.md5().hexdigest()
+            raise (BrokenOnServer if empty else DownloadError)(
                 f"the CDN serves an empty file instead of {size} bytes "
                 "(Humble's copy is broken)"
             )
@@ -92,15 +113,29 @@ def fetch(url, target, size, md5, http=None, progress=None, current=None):
 
 
 def _get(http, url):
-    try:
-        r = http.get(
-            url,
-            stream=True,
-            timeout=TIMEOUT,
-            headers={"Accept-Encoding": "identity"},
-        )
-    except (requests.ConnectionError, requests.Timeout) as e:
-        raise DownloadError(e.__class__.__name__) from e
+    for _ in range(MAX_REDIRECTS + 1):
+        if not ALLOWED_URL.match(url):
+            raise DownloadError("the download link does not lead to Humble over https")
+        try:
+            r = http.get(
+                url,
+                stream=True,
+                timeout=TIMEOUT,
+                headers={"Accept-Encoding": "identity"},
+                allow_redirects=False,
+            )
+        # ValueError: urllib3's on an odd host name; the texts may hold the link
+        except (requests.RequestException, ValueError) as e:
+            raise DownloadError(e.__class__.__name__) from None
+        if r.status_code not in (301, 302, 303, 307, 308):
+            break
+        r.close()
+        try:
+            url = urljoin(url, r.headers.get("Location", ""))
+        except ValueError:
+            raise DownloadError("redirected to an unusable link") from None
+    else:
+        raise DownloadError("too many redirects")
     if r.status_code in (200, 403, 410):
         if r.status_code == 200:
             return r
@@ -111,14 +146,19 @@ def _get(http, url):
 
 
 def _stream(r, target, size, md5, progress):
-    part = target + ".part"
+    part = part_path(target)
+    # without this a server could fill the disk
+    announced = re.fullmatch(r"[0-9]{1,18}", r.headers.get("Content-Length", ""))
+    most = max(size, int(announced[0]) if announced else 0)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     d = Digests()
     try:
-        with open(part, "wb") as f:
+        with open_new(part) as f:
             for chunk in r.iter_content(CHUNK):
                 f.write(chunk)
                 d.update(chunk)
+                if d.size > most:
+                    raise DownloadError(f"got more than the expected {most} bytes")
                 if progress:
                     progress(d.size, size)
         if (d.size, d.md5()) != (size, md5) and not _proven(r.headers, d):
@@ -126,9 +166,9 @@ def _stream(r, target, size, md5, progress):
                 raise DownloadError(f"got {d.size} bytes, expected {size}")
             raise DownloadError("md5 does not match the catalog")
     except BaseException as e:
-        _remove(part)
+        discard(part)
         if isinstance(e, requests.RequestException):
-            raise DownloadError(e.__class__.__name__) from e
+            raise DownloadError(e.__class__.__name__) from None
         raise
     return part, d.size, d.md5()
 
@@ -171,8 +211,17 @@ def _header_md5(headers):
     return raw.hex() if len(raw) == 16 else None
 
 
-def _remove(path):
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+def discard(part):
+    """Remove the tool's own .part, waiting for a scanner that still holds it;
+    if it stays locked, leave it with a warning rather than fail the file."""
+    for delay in LOCKED_RETRIES:
+        try:
+            os.remove(part)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if delay is None:
+                logger.warning("%s stays locked; delete it by hand", part)
+                return
+            time.sleep(delay)

@@ -8,6 +8,7 @@ import requests
 
 from humbledownloader import download
 from humbledownloader.download import Digests, DownloadError, LinkExpired, fetch
+from humbledownloader.paths import part_path
 from tests.fakes import FakeHttp, FakeResponse, md5
 
 URL = "https://cdn.humble.com/x/a.pdf?t=secret"
@@ -25,7 +26,7 @@ def test_fetch_writes_part_and_checks(tmp_path):
     resp = FakeResponse(200, content=DATA)
     h = http_with(resp)
     part, size, digest = fetch(URL, target, len(DATA), md5(DATA), http=h)
-    assert part == target + ".part"
+    assert part == part_path(target)
     assert (size, digest) == (len(DATA), md5(DATA))
     with open(part, "rb") as f:
         assert f.read() == DATA
@@ -51,7 +52,7 @@ def test_fetch_rejects_bad_content(tmp_path, content, size, digest, message):
             digest,
             http=http_with(FakeResponse(200, content=content)),
         )
-    assert not os.path.exists(target + ".part")
+    assert not os.path.exists(part_path(target))
 
 
 @pytest.mark.parametrize("status", [403, 410])
@@ -77,7 +78,7 @@ def test_interrupted_download_removes_part(tmp_path, exc):
     resp = FakeResponse(200, content=DATA, iter_exc=exc)
     with pytest.raises((KeyboardInterrupt, DownloadError)):
         fetch(URL, target, len(DATA) * 2, md5(DATA), http=http_with(resp))
-    assert not os.path.exists(target + ".part")
+    assert not os.path.exists(part_path(target))
     assert resp.closed
 
 
@@ -154,7 +155,7 @@ def test_newer_file_without_proof_is_rejected(tmp_path, headers):
     resp = FakeResponse(200, content=NEW, headers=headers)
     with pytest.raises(DownloadError, match="expected"):
         fetch(URL, target, len(DATA), md5(DATA), http=http_with(resp))
-    assert not os.path.exists(target + ".part")
+    assert not os.path.exists(part_path(target))
 
 
 def test_same_size_other_md5_is_accepted_only_with_proof(tmp_path):
@@ -186,7 +187,7 @@ def test_empty_cdn_object_is_named_as_such(tmp_path):
     )
     with pytest.raises(DownloadError, match="empty file instead of 16 bytes"):
         fetch(URL, target, len(DATA), md5(DATA), http=http_with(resp))
-    assert not os.path.exists(target + ".part")
+    assert not os.path.exists(part_path(target))
 
 
 @pytest.mark.parametrize("cuts", [[], [1], [3, 4, 5], [4, 8], [2, 7, 11, 12, 20]])
@@ -247,7 +248,7 @@ def test_file_on_disk_proven_by_the_cdn_is_not_downloaded(tmp_path):
     result = fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
     assert result == (None, len(NEW), md5(NEW))
     assert h.count("GET") == 1 and resp.closed
-    assert not os.path.exists(current + ".part")
+    assert not os.path.exists(part_path(current))
 
 
 def test_file_on_disk_of_the_same_length_but_other_content_is_downloaded(
@@ -267,7 +268,7 @@ def test_file_on_disk_of_the_same_length_but_other_content_is_downloaded(
 
     monkeypatch.setattr(download, "_hash_file", spy)
     part, _, digest = fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
-    assert part == current + ".part" and digest == md5(NEW)
+    assert part == part_path(current) and digest == md5(NEW)
     assert h.count("GET") == 2
     assert closed_when_hashing == [True] and second.closed
 
@@ -299,7 +300,7 @@ def test_retry_after_an_expired_link_does_not_hash_the_file_again(
     with pytest.raises(LinkExpired):
         fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
     part, _, _ = fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
-    assert part == current + ".part" and reads == [current]
+    assert part == part_path(current) and reads == [current]
 
 
 def test_empty_file_on_disk_is_not_proven_by_an_empty_cdn_object(tmp_path):
@@ -332,7 +333,7 @@ def test_file_on_disk_of_another_length_is_not_hashed(tmp_path, monkeypatch):
     monkeypatch.setattr(download, "_hash_file", None)  # calling it would fail
     h = http_with(FakeResponse(200, content=NEW, headers=cdn_headers()))
     part, _, _ = fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
-    assert part == current + ".part" and h.count("GET") == 1
+    assert part == part_path(current) and h.count("GET") == 1
 
 
 def test_refused_second_request_after_the_disk_check(tmp_path):
@@ -342,4 +343,4 @@ def test_refused_second_request_after_the_disk_check(tmp_path):
     h.add("GET", URL, [FakeResponse(200, headers=cdn_headers()), refused])
     with pytest.raises(LinkExpired):
         fetch(URL, current, len(DATA), md5(DATA), http=h, current=current)
-    assert not os.path.exists(current + ".part") and refused.closed
+    assert not os.path.exists(part_path(current)) and refused.closed

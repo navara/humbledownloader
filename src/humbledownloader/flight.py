@@ -17,7 +17,10 @@ class LayoutError(Exception):
 
 def flight_text(html):
     """Decode and join all flight chunks of a page; LayoutError if there are none."""
-    chunks = [json.loads(m.group(1)) for m in PUSH_RE.finditer(html)]
+    try:
+        chunks = [json.loads(m.group(1)) for m in PUSH_RE.finditer(html)]
+    except ValueError as e:
+        raise LayoutError("a flight chunk is not valid JSON") from e
     if not chunks:
         raise LayoutError("page has no Next.js flight data")
     return "".join(chunks)
@@ -63,7 +66,7 @@ def _extract(text, start, key):
             if depth == 0:
                 try:
                     return json.loads(text[start : i + 1])
-                except ValueError as e:
+                except (ValueError, RecursionError) as e:
                     raise LayoutError(f'"{key}" is not valid JSON') from e
         i += 1
     raise LayoutError(f'"{key}" is cut off')

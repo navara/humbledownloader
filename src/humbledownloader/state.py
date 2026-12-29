@@ -2,16 +2,22 @@
 
 {"version": 1, "files": {"<entry.key>": {"path": "<relative>", "size": int,
  "md5": str, "verified": bool, "source": "download" | "adopted",
- "disk_size": int, "disk_md5": str}}}
+ "disk_size": int, "disk_md5": str}},
+ "broken": {"<entry.key>": {"size": int, "md5": str, "since": "<date>"}}}
 
 size and md5 are the catalog's; disk_size/disk_md5 are present only when Humble
-served another file than its catalog lists.
+served another file than its catalog lists. "broken" (absent until needed) names files
+whose copy on Humble's server is empty, with the size and md5 the catalog had then.
 """
 
+import datetime
 import enum
+import io
 import json
 import os
 import time
+
+from .paths import open_new
 
 STATE_NAME = ".humble-state.json"
 VERSION = 1
@@ -27,7 +33,7 @@ def load(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         hint = (
             f"{path}.tmp holds the last write that did not complete; check it"
             if os.path.exists(path + ".tmp")
@@ -41,6 +47,12 @@ def load(path):
         not isinstance(data, dict)
         or data.get("version") != VERSION
         or not isinstance(data.get("files"), dict)
+        or not all(
+            isinstance(r, dict) and isinstance(r.get("path", ""), str)
+            for r in data["files"].values()
+        )
+        or not isinstance(data.get("broken", {}), dict)
+        or not all(isinstance(r, dict) for r in data.get("broken", {}).values())
     ):
         raise StateError(
             f"{path} is not a version {VERSION} state file; left untouched"
@@ -48,13 +60,16 @@ def load(path):
     return data
 
 
-def save(path, data):
+def save(path, data, ensure_ascii=False):
     """Write atomically: temp file, fsync, replace. Windows may briefly lock the
     target (antivirus, indexer, backup), so retry; if it stays locked, fail loudly
     rather than write in place (a crash mid-write would truncate the state)."""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+    with io.TextIOWrapper(open_new(tmp), encoding="utf-8") as f:
+        try:
+            json.dump(data, f, ensure_ascii=ensure_ascii, indent=1, sort_keys=True)
+        except UnicodeEncodeError as e:
+            raise StateError(f"{path} was not saved: broken character in it") from e
         f.flush()
         os.fsync(f.fileno())
     for delay in (0.1, 0.5, 2.0, 5.0):
@@ -66,6 +81,24 @@ def save(path, data):
     raise StateError(
         f"{path} stays locked by another program; the new state is in {tmp}"
     )
+
+
+def mark_broken(data, entry):
+    data.setdefault("broken", {})[entry.key] = {
+        "size": entry.size,
+        "md5": entry.md5,
+        "since": datetime.date.today().isoformat(),
+    }
+
+
+def clear_broken(data, entry):
+    data.get("broken", {}).pop(entry.key, None)
+
+
+def is_broken(data, entry):
+    """Found broken before, and the catalog still lists the same file."""
+    mark = data.get("broken", {}).get(entry.key, {})
+    return (mark.get("size"), mark.get("md5")) == (entry.size, entry.md5)
 
 
 class Action(enum.Enum):

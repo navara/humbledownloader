@@ -8,11 +8,14 @@ carefully is not enough. install() redacts every log record when it is created
 thread and in other threads, and warnings.
 """
 
+import datetime
 import logging
 import re
 import sys
 import threading
 import traceback
+
+from .paths import HIDDEN_CHARS, check_regular
 
 # any query string after a URL or a bare path ("': /humblebundle/a.pdf?t=...")
 URL_QUERY = re.compile(r"((?:https?://|(?<![\w.~-])/)[^\s?#\"'<>]*)\?[^\s\"'<>)]*")
@@ -41,8 +44,27 @@ def redact(text):
     return PRODUCT_KEY.sub("<redacted>", text)
 
 
+def _escape(text, keep=""):
+    """Control characters made visible: site text must not steer the terminal."""
+    return HIDDEN_CHARS.sub(
+        lambda m: m[0] if m[0] in keep else m[0].encode("unicode_escape").decode(),
+        text,
+    )
+
+
+def one_line(text):
+    """For site text inside a message: no line breaks either. Redacted first, since
+    an escaped character next to a key would hide it."""
+    return _escape(redact(text))
+
+
 def _redact_record(record):
-    record.msg = redact(record.getMessage())
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            one_line(str(a)) if isinstance(a, (str, BaseException)) else a
+            for a in record.args
+        )
+    record.msg = _escape(redact(record.getMessage()), keep="\n\t")
     record.args = None
     if record.exc_info:
         record.exc_text = redact(
@@ -77,10 +99,30 @@ def install(level=logging.INFO, stream=None):
     logging.captureWarnings(True)
 
     def excepthook(exc_type, exc, tb):
-        sys.stderr.write(redact("".join(traceback.format_exception(exc_type, exc, tb))))
+        text = redact("".join(traceback.format_exception(exc_type, exc, tb)))
+        text = _escape(text, keep="\n\t")
+        sys.stderr.write(text)
+        for h in root.handlers:
+            if isinstance(h, logging.FileHandler):
+                try:
+                    h.stream.write(text)
+                    h.flush()
+                except (OSError, ValueError):
+                    # raising here would make Python print the unredacted original
+                    sys.stderr.write("The log file could not be written\n")
 
     def thread_hook(args):
         excepthook(args.exc_type, args.exc_value, args.exc_traceback)
 
     sys.excepthook = excepthook
     threading.excepthook = thread_hook
+
+
+def log_to_file(path, title):
+    """Append everything logged from now on to `path` too, after a line with `title`."""
+    check_regular(path)
+    handler = logging.FileHandler(path, encoding="utf-8", errors="backslashreplace")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    now = datetime.datetime.now().astimezone().isoformat(" ", "seconds")
+    handler.stream.write(f"\n=== {title}, {now}\n")
+    logging.getLogger().addHandler(handler)

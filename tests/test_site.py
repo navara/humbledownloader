@@ -253,6 +253,46 @@ def test_purchased_ids_pages_through_and_keeps_only_ids():
     assert site_with(http).purchased_ids(logged_in_page()) == ["p1", "p2"]
 
 
+def test_library_read_reports_progress(caplog):
+    chunks = [CHUNK] + [f"/_next/static/chunks/{n}.js" for n in range(11)]
+    http = FakeHttp()
+    for c in chunks:
+        http.add("GET", c, FakeResponse(200, CHUNK_JS if c == CHUNK else ""))
+
+    def listing(kwargs):
+        paging = {"page": int(kwargs["files"]["_1_page"][1]), "totalPages": 7}
+        return FakeResponse(
+            200, rsc({"results": [], "pagination": paging, "success": True})
+        )
+
+    http.add("POST", "/home/library", listing)
+    with caplog.at_level("INFO"):
+        site_with(http).purchased_ids(logged_in_page(chunks=chunks))
+    assert [r.getMessage() for r in caplog.records] == [
+        "Reading 12 site scripts",
+        "Read 10/12 site scripts",
+        "Read 5/7 pages of the Purchased list",
+        "Read 7/7 pages of the Purchased list",
+    ]
+
+
+def test_sign_without_html_reads_the_item_page_once():
+    http = site_and_chunks()
+    http.add("GET", ITEM, FakeResponse(200, logged_in_page()))
+    http.add("POST", ITEM, sign_response({"k": {"a.pdf": "u"}}))
+    site = site_with(http)
+    for _ in range(2):
+        assert site.sign("p1", None, ["e1"])[("k", "a.pdf")] == "u"
+    assert http.count("GET", "https://www.humblebundle.com" + ITEM) == 1
+
+
+def test_sign_without_html_logged_out_is_session_lost():
+    http = site_and_chunks()
+    http.add("GET", ITEM, FakeResponse(200, page({"user": {"logged_in": False}})))
+    with pytest.raises(SessionLost):
+        site_with(http).sign("p1", None, ["e1"])
+
+
 def site_and_chunks():
     http = FakeHttp()
     http.add("GET", CHUNK, FakeResponse(200, CHUNK_JS))

@@ -38,6 +38,7 @@ LIST_EMPTY_STATE = (
     '[{"results":[],"pagination":{"page":1,"totalPages":1,"totalDocs":0},'
     '"success":true},"$K1"]'
 )
+ITEM_ID = re.compile(r"[A-Za-z0-9_-]+")
 CHUNK_RE = re.compile(r"/_next/static/chunks/[A-Za-z0-9_.~-]+\.js")
 
 
@@ -177,20 +178,29 @@ class Site:
             + re.escape(name)
             + r'"\)'
         )
-        for chunk in sorted(set(CHUNK_RE.findall(html))):
+        chunks = sorted(set(CHUNK_RE.findall(html)))
+        logger.info("Reading %d site scripts", len(chunks))
+        for n, chunk in enumerate(chunks, 1):
             r = self._request("GET", chunk)
             if r.status_code != 200:
                 # a missing chunk could hide a second id: never decide without it
                 raise SiteError(f"GET {chunk}: HTTP {r.status_code}")
             ids |= set(pattern.findall(r.text))
+            if n % 10 == 0:
+                logger.info("Read %d/%d site scripts", n, len(chunks))
         if len(ids) != 1:
             raise LayoutError(f"server action {name}: found {len(ids)} ids on {path}")
         self._actions[name] = ids.pop()
         return self._actions[name]
 
     def _action(self, path, name, html, headers_extra=None, **kwargs):
-        """POST a server action; rediscover its id once if Humble redeployed."""
-        aid = self._actions.get(name) or self._discover(path, html, name)
+        """POST a server action; rediscover its id once if Humble redeployed.
+        html (the page at path) may be None: it is read when the id is not known."""
+        aid = self._actions.get(name)
+        if aid is None:
+            if html is None:
+                html, _ = self.page(path)
+            aid = self._discover(path, html, name)
         for again in (True, False):
             headers = {"Accept": "text/x-component", "Next-Action": aid, "Origin": BASE}
             headers.update(headers_extra or {})
@@ -252,13 +262,14 @@ class Site:
                 if pid not in ids:
                     ids.append(pid)
             del data  # rows carry key data; keep nothing but the ids
+            if page % 5 == 0 or page == pages:
+                logger.info("Read %d/%d pages of the Purchased list", page, pages)
             page += 1
         return ids
 
     def item(self, product_entitlement_id):
         """(html, catalog.Item) of one item page."""
-        path = "/home/library/" + product_entitlement_id
-        html, text = self.page(path)
+        html, text = self.page(_item_path(product_entitlement_id))
         return html, catalog.parse_item(text, product_entitlement_id)
 
     def sign(self, product_entitlement_id, html, entitlement_ids):
@@ -267,7 +278,7 @@ class Site:
         The response names files by url.web, which may carry a publisher prefix;
         both the full value and its last part are mapped.
         """
-        path = "/home/library/" + product_entitlement_id
+        path = _item_path(product_entitlement_id)
         data = self._action(
             path,
             SIGN_ACTION,
@@ -302,6 +313,14 @@ class Site:
         return out
 
 
+def _item_path(product_entitlement_id):
+    """The id may come from the catalog file, which others may have edited: it must
+    not lead to another page."""
+    if not ITEM_ID.fullmatch(product_entitlement_id):
+        raise LayoutError(f"unexpected item id {product_entitlement_id!r}")
+    return "/home/library/" + product_entitlement_id
+
+
 def _base(name):
     return name.rsplit("/", 1)[-1]
 
@@ -312,7 +331,7 @@ def _row(text, row_id, name):
         if line.startswith(prefix):
             try:
                 return json.loads(line[len(prefix) :])
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
                 raise LayoutError(f"{name}: row {row_id} is not JSON") from e
     raise LayoutError(f"{name}: response has no row {row_id}")
 
