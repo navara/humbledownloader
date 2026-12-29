@@ -417,11 +417,16 @@ def test_item_id_cannot_name_another_page(pid):
     assert http.calls == []
 
 
-def test_deeply_nested_or_odd_page_data_is_a_layout_error():
+def test_deeply_nested_or_odd_page_data_is_a_layout_error(monkeypatch):
     with pytest.raises(LayoutError):
         purchased_product_ids(["text"])
+
+    def too_deep(text):  # how deep is too deep depends on the machine's stack
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
     with pytest.raises(LayoutError):
-        find_value('"k":' + "[" * 100_000 + "]" * 100_000, "k")
+        find_value('"k":[[]]', "k")
 
 
 def test_catalog_save_never_follows_a_link(lib, outside):
