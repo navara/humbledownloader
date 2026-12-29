@@ -108,9 +108,8 @@ humbledl {list,download} -l LIBRARY -c COOKIE_FILE [-x [PLATFORM ...]] [-i ITEM]
 
 Platform values seen on the site: `windows mac linux ebook audio video android image other`.
 
-Put `list` or `download` before the options, as in the examples below: `--exclude-platform` takes any number of values and `--log` an optional one, so a command
-written right after them would be read as a platform or file name. For the same reason write `-x` and `-o` on their own or last in a group: `-ro` works, but
-`-xu` would exclude a platform called "u".
+`list` or `download` may stand anywhere on the line. Write the short options `-x` and `-o` on their own or last in a group, because they take values: `-ro`
+works, but `-xu` would exclude a platform called "u".
 
 Recommended first run: `list`, then read the output and the summary before running `download`. With an empty library folder, `list` shows
 mostly "would download" and "excluded".
@@ -292,7 +291,8 @@ The tests use fakes and scrubbed fixtures; they never touch the network or a rea
 
 A release is cut by pushing a version tag; pushing to `main` publishes nothing.
 
-1. Bump the version in `pyproject.toml` and `src/humbledownloader/__init__.py` (a test checks they agree), run `uv lock`, and commit.
+1. Bump the version in `pyproject.toml` and `src/humbledownloader/__init__.py` (a test checks they agree), run `uv lock`, write the notes for users in
+   `CHANGELOG.md` (what to do before updating, what is new, different and fixed), and commit.
 2. Tag that commit and push the tag:
 
    ```sh
@@ -300,11 +300,11 @@ A release is cut by pushing a version tag; pushing to `main` publishes nothing.
    git push origin v0.1.0
    ```
 
-The [release workflow](.github/workflows/release.yml) refuses a tag that does not match the `pyproject.toml` version and runs the full CI matrix. It then
-builds the executables with PyInstaller (`packaging/launcher.py`) on Windows, Linux and macOS and runs `packaging/smoke_test.py` against each one: it checks
-`--version`, `--help` and the cookie file error, then sends the first request to a closed local proxy, which proves that HTTPS support and the CA bundle
-survived freezing without contacting Humble. Only when all of that passes does it publish the GitHub release, with the archives, the wheel, the sdist,
-`SHA256SUMS` and generated release notes. A failed run publishes nothing, so after a fix delete the tag, re-tag and push again.
+The [release workflow](.github/workflows/release.yml) refuses a tag that does not match the `pyproject.toml` version or has no notes in `CHANGELOG.md`, and runs
+the full CI matrix. It then builds the executables with PyInstaller (`packaging/launcher.py`) on Windows, Linux and macOS and runs `packaging/smoke_test.py`
+against each one: it checks `--version`, `--help` and the cookie file error, then sends the first request to a closed local proxy, which proves that HTTPS
+support and the CA bundle survived freezing without contacting Humble. Only when all of that passes does it publish the GitHub release, with the archives, the
+wheel, the sdist, `SHA256SUMS` and the notes from `CHANGELOG.md`. A failed run publishes nothing, so after a fix delete the tag, re-tag and push again.
 
 To prove the builds without releasing, run the workflow by hand from `main` (`gh workflow run release.yml`): it does everything except publish.
 

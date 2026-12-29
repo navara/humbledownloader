@@ -25,12 +25,15 @@ from .state import StateError
 logger = logging.getLogger(__name__)
 
 DEFAULT_EXCLUDE = ["mac", "linux"]
+COMMANDS = ["list", "download"]
 AUTO_LOG = object()  # --log without a file name; an empty name stays an error
 
 
 def parse_args(args):
     parser = argparse.ArgumentParser(
         prog="humbledl",
+        usage="humbledl [-h] [--version] {list,download} -l LIBRARY -c COOKIE_FILE "
+        "[-x [PLATFORM ...]] [-i ITEM] [-u] [-r] [-o [FILE]]",
         description="Download your Humble Bundle library from the Humble website.",
     )
     parser.add_argument(
@@ -38,7 +41,7 @@ def parse_args(args):
     )
     parser.add_argument(
         "command",
-        choices=["list", "download"],
+        choices=COMMANDS,
         help="list: show what would be adopted and downloaded (changes no files, "
         "saves what it read for --use-cache); "
         "download: adopt existing files and download the rest",
@@ -87,6 +90,10 @@ def parse_args(args):
         help="also append everything the tool prints to this file, with times "
         "(without FILE: humbledl-<date>-<time>.log in the current folder)",
     )
+    # -o and -x would take a command that follows them for their own value
+    found = [n for n, a in enumerate(args) if a in COMMANDS]
+    if len(found) == 1:
+        args = [args[found[0]], *args[: found[0]], *args[found[0] + 1 :]]
     parsed = parser.parse_args(args)
     if parsed.use_cache and parsed.command == "list":
         parser.error("--use-cache works with download only")

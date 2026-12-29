@@ -38,6 +38,11 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - name: CHANGELOG.md has notes for this version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 packaging/release_notes.py "$VERSION"
+
   test:
     needs: check-tag
     uses: ./.github/workflows/ci.yml
@@ -131,6 +136,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.check-tag.outputs.version }}
-        run: >-
-          gh release create "$TAG" out/*
-          --verify-tag --title "humbledl $VERSION" --generate-notes
+        run: |
+          python3 packaging/release_notes.py "$VERSION" > notes.md
+          gh release create "$TAG" out/* --verify-tag --title "humbledl $VERSION" --notes-file notes.md --generate-notes

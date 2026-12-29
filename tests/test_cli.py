@@ -134,6 +134,26 @@ def test_short_options(tmp_path):
     assert args.use_cache and args.retry_broken and args.log is AUTO_LOG
 
 
+@pytest.mark.parametrize("command", ["list", "download"])
+@pytest.mark.parametrize("options", ["--log", "-o", "-x mac", "-x mac --log", "-i X"])
+def test_command_may_stand_anywhere(command, options):
+    from humbledownloader.cli import parse_args
+
+    before = parse_args(f"{command} -l L -c C {options}".split())
+    assert before.command == command
+    assert parse_args(f"-l L -c C {options} {command}".split()) == before
+    assert parse_args(f"-l L {options} {command} -c C".split()) == before
+
+
+def test_values_named_like_a_command_stay_values():
+    from humbledownloader.cli import parse_args
+
+    args = parse_args(["list", "-l", "L", "-c", "C", "-i", "download"])
+    assert (args.command, args.item) == ("list", "download")
+    args = parse_args(["-l", "L", "-c", "C", "--log", "list", "download"])
+    assert (args.command, args.log) == ("download", "list")
+
+
 def test_automatic_log_names_are_never_shared(tmp_path, monkeypatch):
     from humbledownloader.cli import new_log
 
