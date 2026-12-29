@@ -83,6 +83,10 @@ class Lock:
             except FileNotFoundError:
                 return False
         try:
+            if created:
+                # before the lock: a run that looks in between must not find it empty,
+                # it would wait for a name while this one is refused and gone
+                self._write(fd)
             try:
                 _try_lock(fd)
             except OSError as e:
@@ -105,9 +109,7 @@ class Lock:
             if os.name != "nt" and not self._still_there(fd):
                 os.close(fd)
                 return False
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()} {_this_system()}".encode())
+            self._write(fd)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -120,6 +122,12 @@ class Lock:
             return os.path.samestat(os.fstat(fd), os.lstat(self.path))
         except FileNotFoundError:
             return False
+
+    @staticmethod
+    def _write(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()} {_this_system()}".encode())
 
     @staticmethod
     def _read(fd):

@@ -125,6 +125,18 @@ def test_only_one_of_several_processes_is_in_at_a_time(tmp_path):
     assert counter.read_text() == "240"
 
 
+def test_new_file_carries_the_name_before_it_is_locked(tmp_path, monkeypatch):
+    real, seen = lock._try_lock, []
+
+    def look(fd):
+        seen.append((tmp_path / LOCK_NAME).read_text(encoding="utf-8"))
+        real(fd)
+
+    monkeypatch.setattr(lock, "_try_lock", look)
+    with Lock(tmp_path):
+        assert seen == [own_name()]
+
+
 def test_drive_without_locks_goes_by_the_file(tmp_path, monkeypatch):
     def unsupported(fd):
         raise OSError(errno.ENOLCK, "no locks available")
